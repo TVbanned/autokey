@@ -130,6 +130,23 @@ function simplifyDailySubmissionForm() {
   else form.prepend(note)
 }
 
+function prepareBareZhihuLinksPaste(event) {
+  const textarea = event.target instanceof HTMLTextAreaElement
+    && event.target.closest('.daily-question-form')
+    ? event.target
+    : null
+  if (!textarea || !event.clipboardData) return
+  const pasted = event.clipboardData.getData('text/plain')
+  const prepared = pasted.replace(
+    /^(\s*)(https?:\/\/(?:www\.)?zhihu\.com\/\S+)(\s*)$/gm,
+    (_, before, url, after) => `${before}知乎\n${url}${after}`,
+  )
+  if (prepared === pasted) return
+  event.preventDefault()
+  textarea.setRangeText(prepared, textarea.selectionStart, textarea.selectionEnd, 'end')
+  textarea.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
 document.addEventListener('click', (event) => {
   const target = event.target instanceof Element ? event.target : null
   if (!target) return
@@ -143,6 +160,8 @@ document.addEventListener('click', (event) => {
     closePage()
   }
 }, true)
+
+document.addEventListener('paste', prepareBareZhihuLinksPaste, true)
 
 export function installAnswererQuestionIncentiveEntry() {
   const observer = new MutationObserver(() => {
