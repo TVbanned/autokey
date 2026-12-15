@@ -1,17 +1,58 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from './supabase'
+import { resolveZhihuAnswerUrls } from './zhihuResolve.js'
+import { cleanZhihuAnswerUrl } from './zhihuUrl.js'
 
 const ADMIN_SESSION_KEY = 'keyflow_admin_session'
+const getAdminSession = () => {
+  try { return JSON.parse(localStorage.getItem(ADMIN_SESSION_KEY)) } catch { return null }
+}
 const getAdminToken = () => {
-  try { return JSON.parse(localStorage.getItem(ADMIN_SESSION_KEY))?.session_token || null } catch { return null }
+  return getAdminSession()?.session_token || null
+}
+const adminCan = (required) => {
+  const session = getAdminSession()
+  if (session?.role === 'super_admin') return true
+  const owned = Array.isArray(session?.permissions) ? session.permissions : []
+  if (owned.includes('all')) return true
+  const requiredList = Array.isArray(required) ? required : [required]
+  return requiredList.some((permission) => owned.includes(permission))
 }
 
-// 虚拟卡密商品（非报销 + 虚拟履约）必须绑定产品 Key 池才能上架
+// 虚拟卡密商品（非报销、非超赞包 + 虚拟履约）必须绑定产品 Key 池才能上架。
+// 报销产品与超赞包都是「运营在站外人工处理」，不需要 Key 池。
 const isVirtualKeyProduct = (item) => Boolean(item)
   && item.category !== 'reimbursement'
+  && item.category !== 'superlike'
   && (item.fulfillment_type || 'virtual') === 'virtual'
 
+// 超赞包：金币下单后由管理员在知乎侧手动充值，后台要强提醒
+const isSuperlikeCatalog = (item) => item?.category === 'superlike'
+
 const parseSteamAppId = (url) => (String(url || '').match(/store\.steampowered\.com\/app\/(\d+)/) || [])[1] || ''
+
+// 作品导出只接受最终可公开访问的规范地址。回答短链必须先经过知乎问题 ID
+// 解析，避免把 /answer/<id> 或不完整的历史值交给运营表格。
+const canonicalPublicWorkUrl = (value) => {
+  const clean = cleanZhihuAnswerUrl(value)
+  if (!clean) return ''
+  try {
+    const parsed = new URL(clean)
+    if (!['http:', 'https:'].includes(parsed.protocol)) return ''
+    let hostname = parsed.hostname.toLowerCase()
+    if (hostname === 'zhihu.com') hostname = 'www.zhihu.com'
+    const pathname = parsed.pathname.replace(/\/+$/, '')
+    if (hostname === 'www.zhihu.com' && /^\/question\/\d+\/answer\/\d+$/.test(pathname)) {
+      return `https://www.zhihu.com${pathname}`
+    }
+    if (hostname === 'zhuanlan.zhihu.com' && /^\/p\/\d+$/.test(pathname)) {
+      return `https://zhuanlan.zhihu.com${pathname}`
+    }
+  } catch {
+    return ''
+  }
+  return ''
+}
 
 // 答主选择器：可搜索（知乎名 / 微信 / 备注），原生 select 无法搜索且之前列表是空的
 function AnswererPicker({ value, onChange, options }) {
@@ -173,11 +214,27 @@ function ProductNamePicker({ value, onChange, options, invalid }) {
 }
 
 export default function CoinShopAdmin() {
-  const [tab, setTab] = useState('catalog')
+  const canCatalog = adminCan(['coin_shop_manage', 'shop_catalog_manage'])
+  const canFulfill = adminCan(['coin_shop_manage', 'shop_order_fulfill'])
+  const canAdjust = adminCan(['coin_shop_manage', 'coin_adjust'])
+  const canScale = adminCan(['coin_shop_manage', 'coin_scale_manage'])
+  const visibleTabs = useMemo(() => [
+    ...(canCatalog ? [['catalog', '商品']] : []),
+    ...(canFulfill ? [['orders', '实物订单'], ['reimbursements', '报销订单'], ['virtualOrders', '虚拟订单']] : []),
+    ...(canAdjust ? [['adjust', '手动调币']] : []),
+    ...(canScale ? [['scale', '系数设置']] : []),
+    ...(canCatalog || canFulfill || canAdjust || canScale ? [['coins', '金币概览']] : []),
+  ], [canCatalog, canFulfill, canAdjust, canScale])
+  const visibleTabKey = visibleTabs.map(([key]) => key).join('|')
+  const [tab, setTab] = useState(visibleTabs[0]?.[0] || 'coins')
+  useEffect(() => {
+    if (!visibleTabs.some(([key]) => key === tab)) setTab(visibleTabs[0]?.[0] || 'coins')
+  }, [tab, visibleTabKey, visibleTabs])
   const [catalog, setCatalog] = useState(null)
   const [orders, setOrders] = useState(null)
   const [reimbursementOrders, setReimbursementOrders] = useState(null)
   const [answerers, setAnswerers] = useState(null)
+  const [selectedPhysicalOrderIds, setSelectedPhysicalOrderIds] = useState(new Set())
   const [backendError, setBackendError] = useState('')
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
@@ -232,7 +289,7 @@ export default function CoinShopAdmin() {
     // 手动调币要能搜答主，这里必须真的把答主列表读出来（原来固定置空，导致下拉是空的）
     if (ansRes.error) console.warn('答主列表暂不可用：', ansRes.error.message)
     setAnswerers(ansRes.error ? [] : (ansRes.data || []))
-    if (ordRes.error) console.warn('兑换订单暂不可用：', ordRes.error.message)
+    if (ordRes.error) console.warn('兑换订单（实物/虚拟）暂不可用：', ordRes.error.message)
     if (reimbRes.error) console.warn('报销订单暂不可用：', reimbRes.error.message)
     if (ovRes.error) console.warn('金币概览暂不可用：', ovRes.error.message)
     setCoinOverview(ovRes.error ? null : (ovRes.data || null))
@@ -284,6 +341,46 @@ export default function CoinShopAdmin() {
   }, [catalog])
 
   const catalogById = useMemo(() => Object.fromEntries((catalog || []).map((item) => [item.id, item])), [catalog])
+
+  // 订单分页口径：产生过收货地址（或商品本身就是实体）的订单归「实物订单」，其余归「虚拟订单」。
+  const isPhysicalOrder = useCallback((order) => {
+    const fd = order?.fulfillment_data || {}
+    const hasAddress = [fd.name, fd.phone, fd.address].some((v) => String(v ?? '').trim())
+    if (hasAddress) return true
+    return (catalogById[order?.catalog_id]?.fulfillment_type || 'virtual') === 'physical'
+  }, [catalogById])
+  const physicalOrders = useMemo(() => (orders || []).filter((o) => isPhysicalOrder(o)), [orders, isPhysicalOrder])
+  const virtualOrders = useMemo(() => (orders || []).filter((o) => !isPhysicalOrder(o)), [orders, isPhysicalOrder])
+  const pendingPhysicalOrders = useMemo(
+    () => physicalOrders.filter((order) => order.status === 'pending'),
+    [physicalOrders],
+  )
+  const selectedPhysicalOrders = useMemo(
+    () => pendingPhysicalOrders.filter((order) => selectedPhysicalOrderIds.has(order.id)),
+    [pendingPhysicalOrders, selectedPhysicalOrderIds],
+  )
+  const allPendingPhysicalSelected = pendingPhysicalOrders.length > 0
+    && selectedPhysicalOrders.length === pendingPhysicalOrders.length
+
+  useEffect(() => {
+    const pendingIds = new Set(pendingPhysicalOrders.map((order) => order.id))
+    setSelectedPhysicalOrderIds((current) => {
+      const next = new Set([...current].filter((id) => pendingIds.has(id)))
+      return next.size === current.size ? current : next
+    })
+  }, [pendingPhysicalOrders])
+
+  // 超赞包待人工充值：页内强提醒 + 侧边栏红点共用同一个数。
+  // 订单未加载完不下发，避免把侧边栏轮询到的真实数字冲成 0；标记完成后立即广播，红点秒消失。
+  const pendingSuperlikeOrders = useMemo(
+    () => (orders || []).filter((order) => order.status === 'pending' && isSuperlikeCatalog(catalogById[order.catalog_id])),
+    [orders, catalogById],
+  )
+  const pendingSuperlikeCount = pendingSuperlikeOrders.length
+  useEffect(() => {
+    if (orders === null) return
+    try { window.dispatchEvent(new CustomEvent('keyflow:superlike-pending', { detail: pendingSuperlikeCount })) } catch { /* 忽略：非浏览器环境 */ }
+  }, [orders, pendingSuperlikeCount])
 
   const savedCoinScale = Number(coinScaleConfig?.value ?? 1) || 0
   const previewCoinScaleRaw = Number(coinScaleDraft)
@@ -455,11 +552,12 @@ export default function CoinShopAdmin() {
     <label className="field"><span>卡片关键词</span><input value={value.card_tags} onChange={(e) => setValue({ ...value, card_tags: e.target.value })} placeholder="如：游戏报销, 3D 测试" /><small>多个关键词用逗号分隔，最多显示两个。</small></label>
     <label className="field"><span>类型</span><select value={value.category} onChange={(e) => {
       const category = e.target.value
-      // 实体周边 = 实体履约（不再需要产品 Key 池）；其余类型回到虚拟履约
-      setValue({ ...value, category, fulfillment_type: category === 'physical' ? 'physical' : 'virtual', ...(category === 'physical' ? { product_name: '' } : {}) })
+      // 实体周边 = 实体履约（不需要产品 Key 池）；超赞包 = 虚拟履约但人工充值（同样不需要 Key 池）
+      const dropProductName = category === 'physical' || category === 'superlike'
+      setValue({ ...value, category, fulfillment_type: category === 'physical' ? 'physical' : 'virtual', ...(dropProductName ? { product_name: '' } : {}) })
       setPriceHint('')
-    }}><option value="game">游戏/卡密（虚拟）</option><option value="physical">实体周边</option><option value="other">其它</option><option value="reimbursement">报销产品</option></select></label>
-    {value.category === 'reimbursement' ? <label className="field"><span>折扣等级</span><input type="number" min="0" max="10" step="0.1" value={value.reimbursement_discount} onChange={(e) => setValue({ ...value, reimbursement_discount: e.target.value })} required /><small>填写 8 表示 8 折，金币按游戏价格 × 0.8 × 100 扣除。</small></label> : <><label className="field"><span>兑换金币</span><input type="number" min="1" value={value.cost_coins} onChange={(e) => setValue({ ...value, cost_coins: e.target.value })} />{autoFill && priceHint ? <small style={{ color: 'var(--c-ink-3)' }}>{priceHint}</small> : null}</label><label className="field"><span>入库库存</span><input type="number" min="0" value={value.stock_total} onChange={(e) => setValue({ ...value, stock_total: e.target.value })} /></label>{value.category !== 'physical' && <label className="field"><span>履约方式</span><select value={value.fulfillment_type} onChange={(e) => setValue({ ...value, fulfillment_type: e.target.value })}><option value="virtual">虚拟（后台发 Key/卡密）</option><option value="physical">实体（需收货地址）</option></select></label>}</>}
+    }}><option value="game">游戏/卡密（虚拟）</option><option value="superlike">超赞包（人工充值）</option><option value="physical">实体周边</option><option value="other">其它</option><option value="reimbursement">报销产品</option></select></label>
+    {value.category === 'reimbursement' ? <label className="field"><span>折扣等级</span><input type="number" min="0" max="10" step="0.1" value={value.reimbursement_discount} onChange={(e) => setValue({ ...value, reimbursement_discount: e.target.value })} required /><small>填写 8 表示 8 折，金币按游戏价格 × 0.8 × 100 扣除。</small></label> : <><label className="field"><span>兑换金币</span><input type="number" min="1" value={value.cost_coins} onChange={(e) => setValue({ ...value, cost_coins: e.target.value })} />{autoFill && priceHint ? <small style={{ color: 'var(--c-ink-3)' }}>{priceHint}</small> : null}</label><label className="field"><span>入库库存</span><input type="number" min="0" value={value.stock_total} onChange={(e) => setValue({ ...value, stock_total: e.target.value })} />{value.category === 'superlike' && <small>每兑换 1 份超赞包扣 1 份库存；填 9999 可当作不限量。</small>}</label>{value.category !== 'physical' && value.category !== 'superlike' && <label className="field"><span>履约方式</span><select value={value.fulfillment_type} onChange={(e) => setValue({ ...value, fulfillment_type: e.target.value })}><option value="virtual">虚拟（后台发 Key/卡密）</option><option value="physical">实体（需收货地址）</option></select></label>}</>}
     <label className="field"><span>所需等级（0=不限）</span><input type="number" min="0" max="100" value={value.min_level} onChange={(e) => setValue({ ...value, min_level: e.target.value })} /></label>
   </>
 
@@ -654,33 +752,101 @@ export default function CoinShopAdmin() {
     setMsg(`调整成功，当前余额 ${data}`)
   }
 
+  // 超赞包：管理员已在知乎为答主账号充值 → 标记完成（走通用发货 RPC，订单变已发货，红点消失）
+  const markSuperlikeCharged = async (order) => {
+    if (backendError) { setMsg('数据库未升级，无法操作'); return }
+    if (!window.confirm(`确认已在知乎为该答主账号充值超赞包${Number(order.qty) > 1 ? ` ×${order.qty}` : ''}？标记后订单变为「已发货」，后台红点会消失。`)) return
+    setBusy(true)
+    const { error } = await supabase.rpc('keyflow_admin_fulfill_redeem', {
+      p_token: adminToken,
+      p_order_id: order.id,
+      p_fulfillment: { superlike: true, text: '超赞包已充值到知乎账号', charged_at: new Date().toISOString() },
+    })
+    setBusy(false)
+    if (error) { setMsg(error.message); return }
+    setMsg('已标记为充值完成')
+    refresh()
+  }
+
   const openFulfill = (order) => {
     if (backendError) { setMsg('数据库未升级，无法发货'); return }
+    // 超赞包：没有卡密可发，点「标记已充值」即可
+    if (isSuperlikeCatalog(catalogById[order.catalog_id])) { markSuperlikeCharged(order); return }
     // 实物订单：点一下就发货，不再弹窗填快递信息
-    if (catalogById[order.catalog_id]?.fulfillment_type === 'physical') { fulfillPhysicalDirect(order); return }
+    if (isPhysicalOrder(order)) { fulfillPhysicalDirect(order); return }
     const fd = order.fulfillment_data || {}
     setFulfillTarget(order)
     setFulfillForm({ text: typeof fd.text === 'string' ? fd.text : '', carrier: fd.carrier || '', tracking: fd.tracking_no || '' })
     setMsg('')
   }
 
-  const fulfillPhysicalDirect = async (order) => {
+  const fulfillPhysicalOrder = (order) => {
     const fd = order.fulfillment_data || {}
-    setBusy(true)
-    const { error } = await supabase.rpc('keyflow_admin_fulfill_redeem', {
+    return supabase.rpc('keyflow_admin_fulfill_redeem', {
       p_token: adminToken,
       p_order_id: order.id,
       p_fulfillment: { name: fd.name || '', phone: fd.phone || '', address: fd.address || '', text: fd.text || '' },
     })
+  }
+
+  const fulfillPhysicalDirect = async (order) => {
+    setBusy(true)
+    const { error } = await fulfillPhysicalOrder(order)
     setBusy(false)
     if (error) { setMsg(error.message); return }
     setMsg('已发货')
     refresh()
   }
 
+  const batchFulfillPhysicalOrders = async () => {
+    if (backendError) { setMsg('数据库未升级，无法发货'); return }
+    const targets = selectedPhysicalOrders
+    if (!targets.length) { setMsg('请先勾选待发货订单'); return }
+    if (!window.confirm(`确认将已选的 ${targets.length} 笔待发货订单标记为已发货？`)) return
+
+    setBusy(true)
+    setMsg('')
+    try {
+      const results = await Promise.all(targets.map(async (order) => {
+        try {
+          const { error } = await fulfillPhysicalOrder(order)
+          return { order, error: error?.message || '' }
+        } catch (error) {
+          return { order, error: error?.message || '网络异常' }
+        }
+      }))
+      const failed = results.filter((item) => item.error)
+      const succeededCount = results.length - failed.length
+      setSelectedPhysicalOrderIds(new Set(failed.map((item) => item.order.id)))
+      await refresh()
+      if (failed.length) {
+        setMsg(`批量发货部分失败：成功 ${succeededCount} 笔，失败 ${failed.length} 笔（${failed[0].error}）`)
+      } else {
+        setMsg(`已批量发货 ${succeededCount} 笔`)
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const togglePhysicalOrderSelection = (orderId) => {
+    setSelectedPhysicalOrderIds((current) => {
+      const next = new Set(current)
+      if (next.has(orderId)) next.delete(orderId)
+      else next.add(orderId)
+      return next
+    })
+  }
+
+  const toggleAllPendingPhysicalOrders = () => {
+    setSelectedPhysicalOrderIds(allPendingPhysicalSelected
+      ? new Set()
+      : new Set(pendingPhysicalOrders.map((order) => order.id)))
+  }
+
   const submitFulfill = async () => {
     if (!fulfillTarget) return
-    const isPhysical = catalogById[fulfillTarget.catalog_id]?.fulfillment_type === 'physical'
+    const isPhysical = isPhysicalOrder(fulfillTarget)
     const recipient = fulfillTarget.fulfillment_data || {}
     let data = {}
     if (isPhysical) {
@@ -708,8 +874,7 @@ export default function CoinShopAdmin() {
 
   // 一键下载「未发货的实物订单」，四列：收件人 / 手机 / 地址 / 物品信息
   const downloadPendingPhysicalOrders = () => {
-    const pending = (orders || []).filter((order) => order.status === 'pending'
-      && catalogById[order.catalog_id]?.fulfillment_type === 'physical')
+    const pending = physicalOrders.filter((order) => order.status === 'pending')
     if (!pending.length) { setMsg('暂无未发货的实物订单'); return }
     const headers = ['收件人', '手机', '地址', '物品信息']
     const rows = pending.map((order) => {
@@ -781,6 +946,47 @@ export default function CoinShopAdmin() {
     URL.revokeObjectURL(url)
   }
 
+  // 导出全部报销订单关联的答主作品。知乎回答短链先解析成
+  // question/{问题}/answer/{回答} 的公开规范地址；解析失败时不出表。
+  const downloadAnswererWorks = async () => {
+    const orders = reimbursementOrders || []
+    if (!orders.length) { setMsg('暂无可导出的答主作品'); return }
+    setBusy(true)
+    setMsg('')
+    try {
+      const resolved = await resolveZhihuAnswerUrls(
+        orders.map((order) => order.article_url),
+        { retries: 1, retryDelayMs: 800 },
+      )
+      const works = resolved.urls.map(canonicalPublicWorkUrl)
+      const invalid = []
+      works.forEach((url, index) => {
+        if (!url) invalid.push(orders[index].answerer_name || nameById[orders[index].answerer_id] || orders[index].answerer_id)
+      })
+      if (invalid.length) {
+        setMsg(`无法导出：${invalid.length} 条作品链接无法解析为知乎公开规范链接（${invalid.slice(0, 3).join('、')}${invalid.length > 3 ? '等' : ''}），请核对原链接后重试`)
+        return
+      }
+
+      const headers = ['答主名称', '作品', '发布时间']
+      const rows = orders.map((order, index) => [
+        order.answerer_name || nameById[order.answerer_id] || order.answerer_id,
+        works[index],
+        fmtTime(order.created_at),
+      ])
+      const csv = '\uFEFF' + [headers, ...rows].map((row) => row.map((cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(',')).join('\n')
+      const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `答主作品_${new Date().toISOString().slice(0, 10)}.csv`
+      link.click()
+      URL.revokeObjectURL(url)
+      setMsg(`已导出 ${rows.length} 条答主作品${resolved.resolvedCount ? `，已解析 ${resolved.resolvedCount} 条回答短链` : ''}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   // 导出「补发 csv」：用户member_id（来自腾讯文档工作表1 的 K 列）/ 盐粒 / 补发数量（应报销金额 × 100）
   const downloadReissueCsv = async () => {
     if (backendError) { setMsg('数据库未升级，无法导出'); return }
@@ -817,11 +1023,16 @@ export default function CoinShopAdmin() {
     <div className="coin-shop-admin" style={{ display: 'grid', gap: 16 }}>
       <div className="panel-head coin-shop-tabs-head" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
         <div className="analytics-tabs" role="tablist">
-          {[['catalog', '商品'], ['orders', '兑换订单'], ['reimbursements', '报销订单'], ['adjust', '手动调币'], ['scale', '系数设置'], ['coins', '金币概览']].map(([k, label]) => (
-            <button key={k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}>{label}{k === 'catalog' ? <b>{(catalog || []).length}</b> : k === 'orders' ? <b>{(orders || []).length}</b> : k === 'reimbursements' ? <b>{(reimbursementOrders || []).length}</b> : null}</button>
+          {visibleTabs.map(([k, label]) => (
+            <button key={k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}>{label}{k === 'catalog' ? <b>{(catalog || []).length}</b> : k === 'orders' ? <b>{physicalOrders.length}</b> : k === 'reimbursements' ? <b>{(reimbursementOrders || []).length}</b> : k === 'virtualOrders' ? <b>{virtualOrders.length}</b> : null}{k === 'virtualOrders' && pendingSuperlikeCount > 0 && <i className="tab-alert-dot" aria-label="有超赞包待充值" />}</button>
           ))}
         </div>
       </div>
+      {pendingSuperlikeCount > 0 && <div className="superlike-alert">
+        <span className="superlike-alert-dot" aria-hidden="true" />
+        <div><b>超赞包待人工充值 {pendingSuperlikeCount} 单</b><small>请在知乎给对应答主账号充值超赞包，完成后到「虚拟订单」点「标记已充值」。</small></div>
+        <button className="outline-button compact" onClick={() => setTab('virtualOrders')}>去处理</button>
+      </div>}
       {backendError && <div className="error-box">数据库尚未升级（迁移草稿：autokey/supabase/migrations/20260908120000_gj_levels_coins_gates_shop_draft.sql）。当前仅展示骨架，不会写入数据。<button onClick={() => setBackendError('')} aria-label="关闭">×</button></div>}
       {msg && <div className="daily-form-msg" style={{ color: msg.includes('失败') || msg.includes('无法') ? '#e53e3e' : '#2f9e44' }}>{msg}</div>}
 
@@ -856,7 +1067,7 @@ export default function CoinShopAdmin() {
                     </span>
                   </td>
                   <td>{c.title}</td>
-                  <td><span className="pill">{c.category === 'reimbursement' ? '报销产品' : c.fulfillment_type === 'physical' ? '实体' : '虚拟'}</span></td>
+                  <td><span className="pill">{c.category === 'reimbursement' ? '报销产品' : c.category === 'superlike' ? '超赞包' : c.fulfillment_type === 'physical' ? '实体' : '虚拟'}</span></td>
                   <td><b>{c.category === 'reimbursement' ? `${c.reimbursement_discount} 折` : c.cost_coins}</b></td>
                   <td>{c.min_level > 0 ? `Lv${c.min_level}+` : '不限'}</td>
                   <td>{c.category === 'reimbursement' ? '不限量' : `${c.stock_left} / ${c.stock_total}`}</td>
@@ -939,21 +1150,40 @@ export default function CoinShopAdmin() {
 
       {tab === 'orders' && (
         <section className="panel">
-          <div className="panel-head"><div><h3>兑换订单</h3><p>绑定产品 Key 池的商品已自动发 Key；其余虚拟商品点「发货」填写 Key/卡密（经站内信交付），实体填写物流。</p></div><button className="outline-button compact" onClick={downloadPendingPhysicalOrders} disabled={(orders || []).filter((o) => o.status === 'pending' && catalogById[o.catalog_id]?.fulfillment_type === 'physical').length === 0}>下载未发货实物订单 Excel</button></div>
+          <div className="panel-head"><div><h3>实物订单</h3><p>下单时填写了收货地址的实体商品订单；点「发货」即标记已发货，运营按收货信息安排物流。</p></div><div className="applicants-head-actions">{selectedPhysicalOrders.length > 0 && <span className="muted">已选 {selectedPhysicalOrders.length} 单</span>}<button className="primary compact" onClick={batchFulfillPhysicalOrders} disabled={busy || !!backendError || selectedPhysicalOrders.length === 0}>{busy ? '处理中…' : `批量发货${selectedPhysicalOrders.length ? ` (${selectedPhysicalOrders.length})` : ''}`}</button><button className="outline-button compact" onClick={downloadPendingPhysicalOrders} disabled={pendingPhysicalOrders.length === 0}>下载未发货实物订单 Excel</button></div></div>
+          <div className="table-wrap"><table><thead><tr><th><input type="checkbox" checked={allPendingPhysicalSelected} disabled={pendingPhysicalOrders.length === 0 || busy || !!backendError} onChange={toggleAllPendingPhysicalOrders} aria-label="选择全部待发货订单" /></th><th>答主</th><th>商品</th><th>数量</th><th>消耗金币</th><th>状态</th><th>收货信息</th><th>下单时间</th><th>操作</th></tr></thead><tbody>
+            {physicalOrders.map((o) => {
+              const fd = o.fulfillment_data || {}
+              const receiver = [fd.name, fd.phone].filter(Boolean).join('　')
+              const address = fd.address || fd.text || ''
+              const shipTo = [receiver, address].filter(Boolean).join('　')
+              const isPending = o.status === 'pending'
+              const isFulfilled = o.status === 'fulfilled' || o.status === 'completed'
+              return <tr key={o.id}><td><input type="checkbox" checked={selectedPhysicalOrderIds.has(o.id)} disabled={!isPending || busy || !!backendError} onChange={() => togglePhysicalOrderSelection(o.id)} aria-label={`选择 ${o.answerer_name || nameById[o.answerer_id] || '这笔'} 的订单`} /></td><td>{o.answerer_name || nameById[o.answerer_id] || '—'}</td><td>{o.catalog_title || catalogTitleById[o.catalog_id] || '—'}</td><td>{o.qty}</td><td>{o.points_spent}</td><td><span className={`pill${isFulfilled ? ' success' : ''}`}>{orderStatusLabel[o.status] || o.status}</span></td><td>{shipTo ? <span className="admin-ship-note">{shipTo}</span> : <span className="muted">暂无收货信息</span>}</td><td>{fmtTime(o.created_at)}</td><td>{isPending ? <div className="review-actions"><button className="primary compact" disabled={!!backendError || busy} onClick={() => openFulfill(o)}>发货</button><button className="compact danger" disabled={!!backendError || busy} onClick={() => cancelOrder(o)}>取消退款</button></div> : <span className="muted">{o.fulfilled_at ? fmtTime(o.fulfilled_at) : '—'}</span>}</td></tr>
+            })}
+            {physicalOrders.length === 0 && <tr><td colSpan="9" className="table-empty">{orders === null ? '加载中…' : '暂无实物订单'}</td></tr>}
+          </tbody></table></div>
+        </section>
+      )}
+
+      {tab === 'virtualOrders' && (
+        <section className="panel">
+          <div className="panel-head"><div><h3>虚拟订单</h3><p>没有产生收货地址的虚拟商品订单：绑定产品 Key 池的已自动发 Key；其余点「发货」填写 Key/卡密（经站内信交付）；超赞包点「标记已充值」。</p></div>{pendingSuperlikeCount > 0 && <span className="superlike-chip pending">超赞包待充值 {pendingSuperlikeCount} 单</span>}</div>
           <div className="table-wrap"><table><thead><tr><th>答主</th><th>商品</th><th>数量</th><th>消耗金币</th><th>状态</th><th>卡密 / Key</th><th>下单时间</th><th>操作</th></tr></thead><tbody>
-            {(orders || []).map((o) => {
+            {virtualOrders.map((o) => {
               const issuedKeys = Array.isArray(o.fulfillment_data?.keys) ? o.fulfillment_data.keys : []
               const manualText = !issuedKeys.length && typeof o.fulfillment_data?.text === 'string' ? o.fulfillment_data.text : ''
-              return <tr key={o.id}><td>{o.answerer_name || nameById[o.answerer_id] || '—'}</td><td>{o.catalog_title || catalogTitleById[o.catalog_id] || '—'}</td><td>{o.qty}</td><td>{o.points_spent}</td><td><span className="pill">{orderStatusLabel[o.status] || o.status}</span></td><td>{issuedKeys.length ? <span className="admin-key-cell">{issuedKeys.map((k) => <code key={k.key_value}>{k.key_value}</code>)}</span> : manualText ? <span className="admin-ship-note">{manualText}</span> : o.status === 'pending' ? <span className="muted">待发货</span> : <span className="muted">—</span>}</td><td>{fmtTime(o.created_at)}</td><td>{o.status === 'pending' ? <div className="review-actions"><button className="compact success" disabled={!!backendError || busy} onClick={() => openFulfill(o)}>发货</button><button className="compact danger" disabled={!!backendError || busy} onClick={() => cancelOrder(o)}>取消退款</button></div> : <span className="muted">{o.fulfilled_at ? fmtTime(o.fulfilled_at) : '—'}</span>}</td></tr>
+              const isSuperlike = isSuperlikeCatalog(catalogById[o.catalog_id])
+              return <tr key={o.id} className={isSuperlike && o.status === 'pending' ? 'superlike-row' : undefined}><td>{o.answerer_name || nameById[o.answerer_id] || '—'}</td><td>{o.catalog_title || catalogTitleById[o.catalog_id] || '—'}</td><td>{o.qty}</td><td>{o.points_spent}</td><td><span className="pill">{orderStatusLabel[o.status] || o.status}</span></td><td>{isSuperlike ? <span className={`superlike-chip${o.status === 'pending' ? ' pending' : ' done'}`}>{o.status === 'pending' ? '超赞包 · 待人工充值' : '超赞包 · 已充值'}</span> : issuedKeys.length ? <span className="admin-key-cell">{issuedKeys.map((k) => <code key={k.key_value}>{k.key_value}</code>)}</span> : manualText ? <span className="admin-ship-note">{manualText}</span> : o.status === 'pending' ? <span className="muted">待发货</span> : <span className="muted">—</span>}</td><td>{fmtTime(o.created_at)}</td><td>{o.status === 'pending' ? <div className="review-actions"><button className={`compact ${isSuperlike ? 'superlike' : 'success'}`} disabled={!!backendError || busy} onClick={() => openFulfill(o)}>{isSuperlike ? '标记已充值' : '发货'}</button><button className="compact danger" disabled={!!backendError || busy} onClick={() => cancelOrder(o)}>取消退款</button></div> : <span className="muted">{o.fulfilled_at ? fmtTime(o.fulfilled_at) : '—'}</span>}</td></tr>
             })}
-            {(!orders || orders.length === 0) && <tr><td colSpan="8" className="table-empty">{orders === null ? '加载中…' : '暂无兑换订单'}</td></tr>}
+            {virtualOrders.length === 0 && <tr><td colSpan="8" className="table-empty">{orders === null ? '加载中…' : '暂无虚拟订单'}</td></tr>}
           </tbody></table></div>
         </section>
       )}
 
       {tab === 'reimbursements' && (
         <section className="panel">
-          <div className="panel-head"><div><h3>游戏稿件报销订单</h3><p>答主提交已发布稿件后，已按下单时商品折扣扣除金币；请在知乎系统完成对应人民币报销。</p></div><div className="reimbursement-export-actions"><button className="outline-button compact" disabled={!reimbursementOrders?.some((order) => order.status !== 'completed')} onClick={downloadUncompletedReimbursements}>下载未完成订单 Excel</button><button className="outline-button compact" disabled={busy || !!backendError || !reimbursementOrders?.some((order) => order.status !== 'completed')} onClick={downloadReissueCsv} title="导出知乎补发模板：用户member_id（腾讯文档工作表1 的 K 列）、盐粒、补发数量（应报销金额 × 100）">{busy ? '导出中…' : '导出补发 csv'}</button></div></div>
+          <div className="panel-head"><div><h3>游戏稿件报销订单</h3><p>答主提交已发布稿件后，已按下单时商品折扣扣除金币；请在知乎系统完成对应人民币报销。</p></div><div className="reimbursement-export-actions"><button className="outline-button compact" disabled={busy || !!backendError || !reimbursementOrders?.length} onClick={downloadAnswererWorks} title="导出答主名称、解析后的公开作品链接和发布时间">{busy ? '解析中…' : '导出答主作品'}</button><button className="outline-button compact" disabled={busy || !reimbursementOrders?.some((order) => order.status !== 'completed')} onClick={downloadUncompletedReimbursements}>下载未完成订单 Excel</button><button className="outline-button compact" disabled={busy || !!backendError || !reimbursementOrders?.some((order) => order.status !== 'completed')} onClick={downloadReissueCsv} title="导出知乎补发模板：用户member_id（腾讯文档工作表1 的 K 列）、盐粒、补发数量（应报销金额 × 100）">{busy ? '导出中…' : '导出补发 csv'}</button></div></div>
           <div className="table-wrap"><table><thead><tr><th>答主</th><th title="来自腾讯文档工作表1 的 K 列（知乎 member_id）">答主 member_id</th><th>游戏</th><th>稿件 URL</th><th>游戏价格</th><th>应报销</th><th>扣除金币</th><th>状态</th><th>提交时间</th><th>操作</th></tr></thead><tbody>
             {(reimbursementOrders || []).map((order) => {
               const memberId = memberIdOf(order)
