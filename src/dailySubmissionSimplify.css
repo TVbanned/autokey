@@ -1,0 +1,17 @@
+/* 答主看板「今日投稿」：只保留多行链接粘贴区，单条链接和标题由系统自动解析。 */
+.daily-question-form.is-link-paste-only .daily-question-form-row {
+  display: none !important;
+}
+
+.daily-question-form.is-link-paste-only .daily-question-form-paste:not(.active) {
+  opacity: 1;
+  background: var(--c-surface);
+}
+
+.daily-submission-auto-parse-note {
+  margin: 0;
+  color: var(--c-ink-3);
+  font-size: var(--fs-label);
+  font-weight: 600;
+  line-height: 1.6;
+}
