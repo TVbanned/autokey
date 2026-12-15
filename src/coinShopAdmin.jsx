@@ -212,6 +212,7 @@ export default function CoinShopAdmin() {
   const [reimbursementOrders, setReimbursementOrders] = useState(null)
   const [answerers, setAnswerers] = useState(null)
   const [selectedPhysicalOrderIds, setSelectedPhysicalOrderIds] = useState(new Set())
+  const [selectedReimbursementOrderIds, setSelectedReimbursementOrderIds] = useState(new Set())
   const [backendError, setBackendError] = useState('')
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
@@ -346,6 +347,24 @@ export default function CoinShopAdmin() {
       return next.size === current.size ? current : next
     })
   }, [pendingPhysicalOrders])
+  const pendingReimbursementOrders = useMemo(
+    () => (reimbursementOrders || []).filter((order) => order.status === 'pending'),
+    [reimbursementOrders],
+  )
+  const selectedReimbursementOrders = useMemo(
+    () => pendingReimbursementOrders.filter((order) => selectedReimbursementOrderIds.has(order.id)),
+    [pendingReimbursementOrders, selectedReimbursementOrderIds],
+  )
+  const allPendingReimbursementsSelected = pendingReimbursementOrders.length > 0
+    && selectedReimbursementOrders.length === pendingReimbursementOrders.length
+
+  useEffect(() => {
+    const pendingIds = new Set(pendingReimbursementOrders.map((order) => order.id))
+    setSelectedReimbursementOrderIds((current) => {
+      const next = new Set([...current].filter((id) => pendingIds.has(id)))
+      return next.size === current.size ? current : next
+    })
+  }, [pendingReimbursementOrders])
 
   // 超赞包待人工充值：页内强提醒 + 侧边栏红点共用同一个数。
   // 订单未加载完不下发，避免把侧边栏轮询到的真实数字冲成 0；标记完成后立即广播，红点秒消失。
@@ -880,20 +899,72 @@ export default function CoinShopAdmin() {
     refresh()
   }
 
+  const updateReimbursementStatus = (order, status) => supabase.rpc(
+    'keyflow_admin_update_game_reimbursement',
+    { p_token: adminToken, p_order_id: order.id, p_status: status, p_admin_note: order.admin_note || '' },
+  )
+
   const completeReimbursement = async (order) => {
+    if (backendError) { setMsg('数据库未升级，无法结算'); return }
     setBusy(true)
-    const { error } = await supabase.rpc('keyflow_admin_update_game_reimbursement', { p_token: adminToken, p_order_id: order.id, p_status: 'completed', p_admin_note: order.admin_note || '' })
+    const { error } = await updateReimbursementStatus(order, 'completed')
     setBusy(false)
     if (error) { setMsg(error.message); return }
-    setMsg('报销订单已完成')
+    setMsg('报销订单已结算')
     refresh()
+  }
+
+  const batchCompleteReimbursements = async () => {
+    if (backendError) { setMsg('数据库未升级，无法结算'); return }
+    const targets = selectedReimbursementOrders
+    if (!targets.length) { setMsg('请先勾选待处理报销订单'); return }
+    if (!window.confirm(`确认将已选的 ${targets.length} 笔待处理报销订单结算？`)) return
+
+    setBusy(true)
+    setMsg('')
+    try {
+      const results = await Promise.all(targets.map(async (order) => {
+        try {
+          const { error } = await updateReimbursementStatus(order, 'completed')
+          return { order, error: error?.message || '' }
+        } catch (error) {
+          return { order, error: error?.message || '网络异常' }
+        }
+      }))
+      const failed = results.filter((item) => item.error)
+      const succeededCount = results.length - failed.length
+      setSelectedReimbursementOrderIds(new Set(failed.map((item) => item.order.id)))
+      await refresh()
+      if (failed.length) {
+        setMsg(`批量结算部分失败：成功 ${succeededCount} 笔，失败 ${failed.length} 笔（${failed[0].error}）`)
+      } else {
+        setMsg(`已批量结算 ${succeededCount} 笔`)
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const toggleReimbursementSelection = (orderId) => {
+    setSelectedReimbursementOrderIds((current) => {
+      const next = new Set(current)
+      if (next.has(orderId)) next.delete(orderId)
+      else next.add(orderId)
+      return next
+    })
+  }
+
+  const toggleAllPendingReimbursements = () => {
+    setSelectedReimbursementOrderIds(allPendingReimbursementsSelected
+      ? new Set()
+      : new Set(pendingReimbursementOrders.map((order) => order.id)))
   }
 
   // 撤回：把「已完成」改回「待处理」（改错点、或需要重新补发时用）
   const reopenReimbursement = async (order) => {
     if (backendError) { setMsg('数据库未升级，无法撤回'); return }
     setBusy(true)
-    const { error } = await supabase.rpc('keyflow_admin_update_game_reimbursement', { p_token: adminToken, p_order_id: order.id, p_status: 'pending', p_admin_note: order.admin_note || '' })
+    const { error } = await updateReimbursementStatus(order, 'pending')
     setBusy(false)
     if (error) { setMsg(error.message); return }
     setMsg('已撤回，状态改回「待处理」')
@@ -1007,7 +1078,7 @@ export default function CoinShopAdmin() {
 
   const fmtTime = (v) => v ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(v)) : '—'
   const orderStatusLabel = { pending: '待发货', fulfilled: '已发货', completed: '已完成', canceled: '已取消', refunded: '已退款' }
-  const reimbursementStatusLabel = { pending: '待处理', processing: '处理中', reimbursed: '已报销', rejected: '已拒绝', canceled: '已取消', completed: '已完成' }
+  const reimbursementStatusLabel = { pending: '待处理', processing: '处理中', reimbursed: '已报销', rejected: '已拒绝', canceled: '已取消', completed: '已结算' }
 
   return (
     <div className="coin-shop-admin" style={{ display: 'grid', gap: 16 }}>
@@ -1173,15 +1244,17 @@ export default function CoinShopAdmin() {
 
       {tab === 'reimbursements' && (
         <section className="panel">
-          <div className="panel-head"><div><h3>游戏稿件报销订单</h3><p>答主提交已发布稿件后，已按下单时商品折扣扣除金币；请在知乎系统完成对应人民币报销。</p></div><div className="reimbursement-export-actions"><button className="outline-button compact" disabled={busy || !!backendError || !reimbursementOrders?.length} onClick={downloadAnswererWorks} title="导出答主名称、解析后的公开作品链接、发布时间和必要备注">{busy ? '解析中…' : '导出答主作品'}</button><button className="outline-button compact" disabled={busy || !reimbursementOrders?.some((order) => order.status !== 'completed')} onClick={downloadUncompletedReimbursements}>下载未完成订单 Excel</button><button className="outline-button compact" disabled={busy || !!backendError || !reimbursementOrders?.some((order) => order.status !== 'completed')} onClick={downloadReissueCsv} title="导出知乎补发模板：用户member_id（腾讯文档工作表1 的 K 列）、盐粒、补发数量（应报销金额 × 100）">{busy ? '导出中…' : '导出补发 csv'}</button></div></div>
-          <div className="table-wrap"><table><thead><tr><th>答主</th><th title="来自腾讯文档工作表1 的 K 列（知乎 member_id）">答主 member_id</th><th>游戏</th><th>稿件 URL</th><th>游戏价格</th><th>应报销</th><th>扣除金币</th><th>状态</th><th>提交时间</th><th>操作</th></tr></thead><tbody>
+          <div className="panel-head"><div><h3>游戏稿件报销订单</h3><p>答主提交已发布稿件后，已按下单时商品折扣扣除金币；请在知乎系统完成对应人民币报销。</p></div><div className="reimbursement-export-actions">{selectedReimbursementOrders.length > 0 && <span className="muted">已选 {selectedReimbursementOrders.length} 单</span>}<button className="primary compact" onClick={batchCompleteReimbursements} disabled={busy || !!backendError || selectedReimbursementOrders.length === 0}>{busy ? '处理中…' : `批量结算${selectedReimbursementOrders.length ? ` (${selectedReimbursementOrders.length})` : ''}`}</button><button className="outline-button compact" disabled={busy || !!backendError || !reimbursementOrders?.length} onClick={downloadAnswererWorks} title="导出答主名称、解析后的公开作品链接、发布时间和必要备注">{busy ? '解析中…' : '导出答主作品'}</button><button className="outline-button compact" disabled={busy || !reimbursementOrders?.some((order) => order.status !== 'completed')} onClick={downloadUncompletedReimbursements}>下载未完成订单 Excel</button><button className="outline-button compact" disabled={busy || !!backendError || !reimbursementOrders?.some((order) => order.status !== 'completed')} onClick={downloadReissueCsv} title="导出知乎补发模板：用户member_id（腾讯文档工作表1 的 K 列）、盐粒、补发数量（应报销金额 × 100）">{busy ? '导出中…' : '导出补发 csv'}</button></div></div>
+          <div className="table-wrap"><table><thead><tr><th><input type="checkbox" checked={allPendingReimbursementsSelected} disabled={pendingReimbursementOrders.length === 0 || busy || !!backendError} onChange={toggleAllPendingReimbursements} aria-label="选择全部待处理报销订单" /></th><th>答主</th><th title="来自腾讯文档工作表1 的 K 列（知乎 member_id）">答主 member_id</th><th>游戏</th><th>稿件 URL</th><th>游戏价格</th><th>应报销</th><th>扣除金币</th><th>状态</th><th>提交时间</th><th>操作</th></tr></thead><tbody>
             {(reimbursementOrders || []).map((order) => {
               const memberId = memberIdOf(order)
-              return <tr key={order.id}><td>{order.answerer_name || nameById[order.answerer_id] || order.answerer_id}</td><td>{memberId || <span className="muted" title={`答主 ID：${order.answerer_id}`}>—</span>}</td><td>{order.game_name}</td><td><a href={order.article_url} target="_blank" rel="noreferrer">查看稿件</a></td><td>¥{Number(order.game_price).toFixed(2)}</td><td>¥{Number(order.reimbursement_amount).toFixed(2)}</td><td>{Number(order.coins_spent).toLocaleString()}</td><td><span className="pill">{reimbursementStatusLabel[order.status] || order.status}</span></td><td>{fmtTime(order.created_at)}</td><td>{order.status === 'completed'
+              const isPending = order.status === 'pending'
+              const isCompleted = order.status === 'completed'
+              return <tr key={order.id}><td><input type="checkbox" checked={selectedReimbursementOrderIds.has(order.id)} disabled={!isPending || busy || !!backendError} onChange={() => toggleReimbursementSelection(order.id)} aria-label={`选择 ${order.answerer_name || nameById[order.answerer_id] || '这笔'} 的报销订单`} /></td><td>{order.answerer_name || nameById[order.answerer_id] || order.answerer_id}</td><td>{memberId || <span className="muted" title={`答主 ID：${order.answerer_id}`}>—</span>}</td><td>{order.game_name}</td><td><a href={order.article_url} target="_blank" rel="noreferrer">查看稿件</a></td><td>¥{Number(order.game_price).toFixed(2)}</td><td>¥{Number(order.reimbursement_amount).toFixed(2)}</td><td>{Number(order.coins_spent).toLocaleString()}</td><td><span className={`pill${isCompleted ? ' success' : ''}`}>{reimbursementStatusLabel[order.status] || order.status}</span></td><td>{fmtTime(order.created_at)}</td><td>{isCompleted
                 ? <button className="outline-button compact" disabled={busy || !!backendError} onClick={() => reopenReimbursement(order)} title="把状态改回「待处理」，该订单会重新出现在补发导出里">撤回</button>
-                : <button className="outline-button compact" disabled={busy || !!backendError} onClick={() => completeReimbursement(order)}>已完成</button>}</td></tr>
+                : <button className="primary compact" disabled={busy || !!backendError} onClick={() => completeReimbursement(order)}>标记结算</button>}</td></tr>
             })}
-            {(!reimbursementOrders || reimbursementOrders.length === 0) && <tr><td colSpan="10" className="table-empty">{reimbursementOrders === null ? '加载中…' : '暂无报销订单'}</td></tr>}
+            {(!reimbursementOrders || reimbursementOrders.length === 0) && <tr><td colSpan="11" className="table-empty">{reimbursementOrders === null ? '加载中…' : '暂无报销订单'}</td></tr>}
           </tbody></table></div>
         </section>
       )}
