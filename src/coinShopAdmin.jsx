@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from './supabase'
 import { resolveZhihuAnswerUrls } from './zhihuResolve.js'
-import { cleanZhihuAnswerUrl } from './zhihuUrl.js'
+import { canonicalPublicWorkUrl, extractWorkUrlCandidates } from './zhihuWorkExport.js'
 
 const ADMIN_SESSION_KEY = 'keyflow_admin_session'
 const getAdminSession = () => {
@@ -30,29 +30,6 @@ const isVirtualKeyProduct = (item) => Boolean(item)
 const isSuperlikeCatalog = (item) => item?.category === 'superlike'
 
 const parseSteamAppId = (url) => (String(url || '').match(/store\.steampowered\.com\/app\/(\d+)/) || [])[1] || ''
-
-// 作品导出只接受最终可公开访问的规范地址。回答短链必须先经过知乎问题 ID
-// 解析，避免把 /answer/<id> 或不完整的历史值交给运营表格。
-const canonicalPublicWorkUrl = (value) => {
-  const clean = cleanZhihuAnswerUrl(value)
-  if (!clean) return ''
-  try {
-    const parsed = new URL(clean)
-    if (!['http:', 'https:'].includes(parsed.protocol)) return ''
-    let hostname = parsed.hostname.toLowerCase()
-    if (hostname === 'zhihu.com') hostname = 'www.zhihu.com'
-    const pathname = parsed.pathname.replace(/\/+$/, '')
-    if (hostname === 'www.zhihu.com' && /^\/question\/\d+\/answer\/\d+$/.test(pathname)) {
-      return `https://www.zhihu.com${pathname}`
-    }
-    if (hostname === 'zhuanlan.zhihu.com' && /^\/p\/\d+$/.test(pathname)) {
-      return `https://zhuanlan.zhihu.com${pathname}`
-    }
-  } catch {
-    return ''
-  }
-  return ''
-}
 
 // 答主选择器：可搜索（知乎名 / 微信 / 备注），原生 select 无法搜索且之前列表是空的
 function AnswererPicker({ value, onChange, options }) {
@@ -946,34 +923,46 @@ export default function CoinShopAdmin() {
     URL.revokeObjectURL(url)
   }
 
-  // 导出全部报销订单关联的答主作品。知乎回答短链先解析成
-  // question/{问题}/answer/{回答} 的公开规范地址；解析失败时不出表。
+  // 导出全部报销订单关联的答主作品。每个单元格可以先拆出多条 URL，
+  // 回答短链逐条解析成公开规范地址；无法规范化的原链接写进备注，
+  // 不阻断同一批其他作品导出。
   const downloadAnswererWorks = async () => {
     const orders = reimbursementOrders || []
     if (!orders.length) { setMsg('暂无可导出的答主作品'); return }
     setBusy(true)
     setMsg('')
     try {
+      const groupedCandidates = orders.map((order) => ({
+        order,
+        candidates: extractWorkUrlCandidates(order.article_url),
+      }))
       const resolved = await resolveZhihuAnswerUrls(
-        orders.map((order) => order.article_url),
+        groupedCandidates.flatMap((item) => item.candidates),
         { retries: 1, retryDelayMs: 800 },
       )
-      const works = resolved.urls.map(canonicalPublicWorkUrl)
-      const invalid = []
-      works.forEach((url, index) => {
-        if (!url) invalid.push(orders[index].answerer_name || nameById[orders[index].answerer_id] || orders[index].answerer_id)
+      let offset = 0
+      const rows = groupedCandidates.flatMap(({ order, candidates }) => {
+        const currentUrls = resolved.urls.slice(offset, offset + candidates.length)
+        offset += candidates.length
+        const validWorks = []
+        const invalid = []
+        currentUrls.forEach((url, index) => {
+          const canonical = canonicalPublicWorkUrl(url)
+          if (canonical) validWorks.push(canonical)
+          else invalid.push(candidates[index])
+        })
+        if (!candidates.length) {
+          invalid.push(String(order.article_url || '').trim() || '（空链接）')
+        }
+        const uniqueWorks = [...new Set(validWorks)]
+        const owner = order.answerer_name || nameById[order.answerer_id] || order.answerer_id
+        const publishedAt = fmtTime(order.created_at)
+        return [
+          ...uniqueWorks.map((work) => [owner, work, publishedAt, '']),
+          ...invalid.map((raw) => [owner, '未解析', publishedAt, `无法解析为知乎公开规范链接，请人工核对：${raw}`]),
+        ]
       })
-      if (invalid.length) {
-        setMsg(`无法导出：${invalid.length} 条作品链接无法解析为知乎公开规范链接（${invalid.slice(0, 3).join('、')}${invalid.length > 3 ? '等' : ''}），请核对原链接后重试`)
-        return
-      }
-
-      const headers = ['答主名称', '作品', '发布时间']
-      const rows = orders.map((order, index) => [
-        order.answerer_name || nameById[order.answerer_id] || order.answerer_id,
-        works[index],
-        fmtTime(order.created_at),
-      ])
+      const headers = ['答主名称', '作品', '发布时间', '备注']
       const csv = '\uFEFF' + [headers, ...rows].map((row) => row.map((cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(',')).join('\n')
       const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
       const link = document.createElement('a')
@@ -981,7 +970,8 @@ export default function CoinShopAdmin() {
       link.download = `答主作品_${new Date().toISOString().slice(0, 10)}.csv`
       link.click()
       URL.revokeObjectURL(url)
-      setMsg(`已导出 ${rows.length} 条答主作品${resolved.resolvedCount ? `，已解析 ${resolved.resolvedCount} 条回答短链` : ''}`)
+      const notedCount = rows.filter((row) => row[3]).length
+      setMsg(`已导出 ${rows.length} 条答主作品${resolved.resolvedCount ? `，已解析 ${resolved.resolvedCount} 条回答短链` : ''}${notedCount ? `；${notedCount} 条无法解析的内容已写入备注` : ''}`)
     } finally {
       setBusy(false)
     }
@@ -1183,7 +1173,7 @@ export default function CoinShopAdmin() {
 
       {tab === 'reimbursements' && (
         <section className="panel">
-          <div className="panel-head"><div><h3>游戏稿件报销订单</h3><p>答主提交已发布稿件后，已按下单时商品折扣扣除金币；请在知乎系统完成对应人民币报销。</p></div><div className="reimbursement-export-actions"><button className="outline-button compact" disabled={busy || !!backendError || !reimbursementOrders?.length} onClick={downloadAnswererWorks} title="导出答主名称、解析后的公开作品链接和发布时间">{busy ? '解析中…' : '导出答主作品'}</button><button className="outline-button compact" disabled={busy || !reimbursementOrders?.some((order) => order.status !== 'completed')} onClick={downloadUncompletedReimbursements}>下载未完成订单 Excel</button><button className="outline-button compact" disabled={busy || !!backendError || !reimbursementOrders?.some((order) => order.status !== 'completed')} onClick={downloadReissueCsv} title="导出知乎补发模板：用户member_id（腾讯文档工作表1 的 K 列）、盐粒、补发数量（应报销金额 × 100）">{busy ? '导出中…' : '导出补发 csv'}</button></div></div>
+          <div className="panel-head"><div><h3>游戏稿件报销订单</h3><p>答主提交已发布稿件后，已按下单时商品折扣扣除金币；请在知乎系统完成对应人民币报销。</p></div><div className="reimbursement-export-actions"><button className="outline-button compact" disabled={busy || !!backendError || !reimbursementOrders?.length} onClick={downloadAnswererWorks} title="导出答主名称、解析后的公开作品链接、发布时间和必要备注">{busy ? '解析中…' : '导出答主作品'}</button><button className="outline-button compact" disabled={busy || !reimbursementOrders?.some((order) => order.status !== 'completed')} onClick={downloadUncompletedReimbursements}>下载未完成订单 Excel</button><button className="outline-button compact" disabled={busy || !!backendError || !reimbursementOrders?.some((order) => order.status !== 'completed')} onClick={downloadReissueCsv} title="导出知乎补发模板：用户member_id（腾讯文档工作表1 的 K 列）、盐粒、补发数量（应报销金额 × 100）">{busy ? '导出中…' : '导出补发 csv'}</button></div></div>
           <div className="table-wrap"><table><thead><tr><th>答主</th><th title="来自腾讯文档工作表1 的 K 列（知乎 member_id）">答主 member_id</th><th>游戏</th><th>稿件 URL</th><th>游戏价格</th><th>应报销</th><th>扣除金币</th><th>状态</th><th>提交时间</th><th>操作</th></tr></thead><tbody>
             {(reimbursementOrders || []).map((order) => {
               const memberId = memberIdOf(order)
