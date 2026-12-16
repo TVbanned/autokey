@@ -163,7 +163,8 @@
       && event.target.closest('.daily-question-form')
       ? event.target
       : null
-    if (!textarea || !event.clipboardData) return
+    // 主包和独立 loader 可能同时加载；同一粘贴事件只能写入一次。
+    if (!textarea || !event.clipboardData || event.defaultPrevented) return
     const pasted = event.clipboardData.getData('text/plain')
     const prepared = pasted.replace(
       /^(\s*)(https?:\/\/(?:www\.)?zhihu\.com\/\S+)(\s*)$/gm,
